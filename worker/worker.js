@@ -3,6 +3,8 @@
  *
  * GET  /slots              -> open, future tour slots with room (and which school each is at)
  * POST /submit             -> creates a Lead (+ linked Student) in Airtable
+ * POST /rebook/open         -> personal tour link: returns first name, location and any upcoming tour
+ * POST /rebook/save         -> books or moves that family's tour on their existing Lead
  * POST /enroll             -> creates an Application in Airtable (an automation emails it to staff)
  * POST /register/open      -> checks link + child's birthday, returns saved answers and documents
  * POST /register/save      -> saves answers; with submit:true, checks completeness and marks Submitted
@@ -54,7 +56,7 @@ export default {
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
         return json({
           ok: true,
-          version: 5,
+          version: 6,
           hasToken: Boolean(env.AIRTABLE_TOKEN),
           base: env.AIRTABLE_BASE || null,
           allowedOrigins: allowed,
@@ -66,6 +68,10 @@ export default {
       if (request.method === "POST" && url.pathname === "/submit") {
         if (allowed.length && !originOk) return json({ ok: false, error: "origin" }, 403, cors);
         return await submit(request, env, cors);
+      }
+      if (request.method === "POST" && url.pathname.startsWith("/rebook/")) {
+        if (!originOk) return json({ ok: false, error: "origin" }, 403, cors);
+        return await rebook(url.pathname.slice("/rebook/".length), request, env, cors);
       }
       if (request.method === "POST" && url.pathname === "/enroll") {
         if (!originOk) return json({ ok: false, error: "origin" }, 403, cors);
@@ -167,6 +173,84 @@ async function submit(request, env, cors) {
   await at(env, "POST", T.students, { records: [{ fields: clean(student) }] });
 
   return json({ ok: true }, 200, cors);
+}
+
+// ---------------------------------------------------------------------------
+// Personal tour link (rooted-foundation.org/book/?k=<Lead record ID>)
+// Lets a family we already know pick a tour time without refilling the visit form.
+// Only the parent's first name, location and tour time ever go back to the browser.
+// ---------------------------------------------------------------------------
+
+const LF = {
+  first: "fldoZxxgz8WwyH3n5",
+  email: "fld8KRLkbUt2FqAaW",
+  status: "fld8mwEbWFFvzLbwT",
+  slot: "fldWwN8jEVF4sea0l",
+  location: "fldm3zlwBeNUEtZTT",
+  start: "fldggZM3yrvjaBT1C",
+  confirmed: "fldZyN1ZU2MJiHQ1Y",
+  reminded: "fldWPxby4jNC8y5D9",
+  eventId: "fldWWuybO9H8Himfn",
+  synced: "fldnawBUm4DQqHZHM",
+};
+// Later stages keep their status, so those families set up a visit by email instead.
+const REBOOK_OK = ["Inquiry", "Tour booked", "Toured", "No-show", "Invited to enroll"];
+
+async function rebook(action, request, env, cors) {
+  let b;
+  try { b = await request.json(); } catch { return json({ ok: false, error: "bad_json" }, 400, cors); }
+  const k = str(b?.k, 17);
+  if (!/^rec[A-Za-z0-9]{14}$/.test(k)) return json({ ok: false, error: "not_found" }, 404, cors);
+
+  let f;
+  try {
+    f = (await at(env, "GET", `${T.leads}/${k}?returnFieldsByFieldId=true`)).fields || {};
+  } catch (err) {
+    if (/-> (403|404)\b/.test(err.message)) return json({ ok: false, error: "not_found" }, 404, cors);
+    throw err;
+  }
+  // No email means this isn't a real Lead (for example, a record ID from another table).
+  if (!f[LF.email]) return json({ ok: false, error: "not_found" }, 404, cors);
+  if (!REBOOK_OK.includes(f[LF.status])) return json({ ok: false, error: "closed" }, 409, cors);
+
+  const currentSlot = (f[LF.slot] || [])[0] || "";
+  const upcoming = Boolean(currentSlot && f[LF.start] && new Date(f[LF.start]) > new Date());
+
+  if (action === "open") {
+    return json({
+      ok: true,
+      first: f[LF.first] || "",
+      location: LOCATIONS.includes(f[LF.location]) ? f[LF.location] : "",
+      tour: upcoming ? f[LF.start] : "",
+    }, 200, cors);
+  }
+
+  if (action === "save") {
+    const location = str(b.location, 80);
+    const slotId = str(b.slotId, 17);
+    if (!LOCATIONS.includes(location)) return json({ ok: false, error: "invalid_location" }, 400, cors);
+    if (!/^rec[A-Za-z0-9]{14}$/.test(slotId)) return json({ ok: false, error: "invalid_slot" }, 400, cors);
+    if (slotId === currentSlot && upcoming && location === f[LF.location]) return json({ ok: true, unchanged: true }, 200, cors);
+
+    const slot = await at(env, "GET", `${T.slots}/${slotId}`);
+    // A family may keep their own slot (to change location) even when it is otherwise full.
+    if (!slot.fields || (slot.fields["Bookable"] !== 1 && slotId !== currentSlot)) return json({ ok: false, error: "slot_full" }, 409, cors);
+    if (!(new Date(slot.fields["Start"]) > new Date())) return json({ ok: false, error: "slot_full" }, 409, cors);
+    if (slot.fields["Location"] && slot.fields["Location"] !== location) return json({ ok: false, error: "location_mismatch" }, 409, cors);
+
+    const fields = {
+      [LF.slot]: [slotId],
+      [LF.location]: location,
+      [LF.status]: "Tour booked",
+      [LF.confirmed]: false, // the Visit Confirmation automation emails the new time
+      [LF.reminded]: false,
+    };
+    // A past tour keeps its calendar event; clearing the ID makes the automation add a new one.
+    if (!upcoming) { fields[LF.eventId] = ""; fields[LF.synced] = ""; }
+    await at(env, "PATCH", `${T.leads}/${k}`, { fields });
+    return json({ ok: true }, 200, cors);
+  }
+  return json({ ok: false, error: "not_found" }, 404, cors);
 }
 
 // ---------------------------------------------------------------------------
