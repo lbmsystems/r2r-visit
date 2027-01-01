@@ -64,3 +64,7 @@ The Worker deploys itself: Cloudflare is connected to this repo (Workers Builds,
 - The Worker re-checks a slot is still open before booking, so two families can't take the last spot.
 - "Info request" is added to the Path field automatically the first time one comes in.
 - Times display in Eastern Time.
+
+## Email logo
+
+`assets/logo-placeholder.png` is used by the visit confirmation and reminder emails (Airtable automations). Do not remove it.
