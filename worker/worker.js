@@ -237,12 +237,16 @@ async function enroll(request, env, cors) {
   if (b.accurate !== true || b.understands !== true) missing.push("Acknowledgment");
   if (missing.length) return json({ ok: false, error: "invalid", missing }, 400, cors);
 
+  // Signature time comes from our server, not the family's device.
+  const now = new Date();
+  const signedAt = now.toLocaleString("en-US", { timeZone: "America/New_York", dateStyle: "long", timeStyle: "long" });
   const has = (v) => (Array.isArray(v) ? v.length : v);
   const summary = Object.entries(f).filter(([, v]) => has(v))
-    .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`).join("\n");
+    .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+    .concat(`Signed and submitted: ${signedAt}`).join("\n");
   const fields = Object.fromEntries(Object.entries(f).filter(([, v]) => has(v)));
   await at(env, "POST", T.applications, {
-    records: [{ fields: { ...fields, "Status": "New", "Submitted": new Date().toISOString(), "Email summary": summary } }],
+    records: [{ fields: { ...fields, "Status": "New", "Submitted": now.toISOString(), "Email summary": summary } }],
   });
   return json({ ok: true }, 200, cors);
 }
