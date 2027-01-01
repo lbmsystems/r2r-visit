@@ -3,6 +3,7 @@
  *
  * GET  /slots              -> open, future tour slots with room (and which school each is at)
  * POST /submit             -> creates a Lead (+ linked Student) in Airtable
+ * POST /enroll             -> creates an Application in Airtable (an automation emails it to staff)
  * POST /register/open      -> checks link + child's birthday, returns saved answers and documents
  * POST /register/save      -> saves answers; with submit:true, checks completeness and marks Submitted
  * POST /register/upload    -> creates a Documents record and attaches the family's file
@@ -26,6 +27,7 @@ const T = {
   leads: "tblPhrTfTQFp0K0Ov",
   students: "tbleVISkmpYcmzHMO",
   slots: "tblD6lO05zdAcG2DL",
+  applications: "tbl1ACKQpR3xuiU2J",
 };
 
 export default {
@@ -52,7 +54,7 @@ export default {
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
         return json({
           ok: true,
-          version: 4,
+          version: 5,
           hasToken: Boolean(env.AIRTABLE_TOKEN),
           base: env.AIRTABLE_BASE || null,
           allowedOrigins: allowed,
@@ -64,6 +66,10 @@ export default {
       if (request.method === "POST" && url.pathname === "/submit") {
         if (allowed.length && !originOk) return json({ ok: false, error: "origin" }, 403, cors);
         return await submit(request, env, cors);
+      }
+      if (request.method === "POST" && url.pathname === "/enroll") {
+        if (!originOk) return json({ ok: false, error: "origin" }, 403, cors);
+        return await enroll(request, env, cors);
       }
       if (request.method === "POST" && url.pathname.startsWith("/register/")) {
         if (allowed.length && !originOk) return json({ ok: false, error: "origin" }, 403, cors);
@@ -160,6 +166,88 @@ async function submit(request, env, cors) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(lead.childBirthday)) student["Birthday"] = lead.childBirthday;
   await at(env, "POST", T.students, { records: [{ fields: clean(student) }] });
 
+  return json({ ok: true }, 200, cors);
+}
+
+// ---------------------------------------------------------------------------
+// Enrollment application (after a tour, before acceptance)
+// ---------------------------------------------------------------------------
+
+const TUITION = ["Child care subsidy", "RootEd scholarship", "Self-pay", "Not sure yet"];
+const YNU = ["Yes", "No", "Not sure"];
+
+async function enroll(request, env, cors) {
+  let b;
+  try { b = await request.json(); } catch { return json({ ok: false, error: "bad_json" }, 400, cors); }
+  if (!b || typeof b !== "object") return json({ ok: false, error: "bad_json" }, 400, cors);
+  // Hidden field people never see. Bots fill it in; say ok and save nothing.
+  if (str(b.website)) return json({ ok: true }, 200, cors);
+
+  // Answers go into an HTML email, so angle brackets are dropped. One-line answers stay on one line.
+  const line = (v, max = 200) => str(v, max).replace(/[<>]/g, "").replace(/\s+/g, " ").trim();
+  const text = (v) => str(v, 3000).replace(/[<>]/g, "");
+  const one = (v, opts) => (opts.includes(v) ? v : "");
+  const many = (v, opts) => (Array.isArray(v) ? opts.filter((o) => v.includes(o)) : []);
+  const date = (v) => {
+    const d = str(v, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d)) ? d : "";
+  };
+  const emailOk = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+  const phoneOk = (v) => /^\+\d{10,15}$/.test(v);
+
+  const f = {
+    "Child legal name": line(b.childName),
+    "Child goes by": line(b.childNickname),
+    "Birthday": date(b.birthday),
+    "Home languages": line(b.homeLanguages),
+    "Current school or care": line(b.currentSchool),
+    "Siblings": line(b.siblings),
+    "Location": one(b.location, LOCATIONS),
+    "Preferred start date": date(b.startDate),
+    "Days needed": one(b.daysNeeded, ["Full week", "Part week"]),
+    "Which days": line(b.whichDays),
+    "Project Center days": one(b.projectDays, YNU),
+    "Guardian 1 name": line(b.g1Name),
+    "Guardian 1 relationship": line(b.g1Relationship),
+    "Guardian 1 phone": line(b.g1Phone, 20),
+    "Guardian 1 email": line(b.g1Email),
+    "Guardian 2 name": line(b.g2Name),
+    "Guardian 2 relationship": line(b.g2Relationship),
+    "Guardian 2 phone": line(b.g2Phone, 20),
+    "Guardian 2 email": line(b.g2Email),
+    "Home address": line(b.address, 300),
+    "Contact preference": many(b.contactBy, ["Email", "Text", "Phone"]),
+    "Communication language": line(b.commLanguage),
+    "Heard about us": line(b.heardAbout),
+    "About the child": text(b.aboutChild),
+    "Family hopes": text(b.hopes),
+    "Learning support": one(b.learningSupport, YNU),
+    "Anything else": text(b.anythingElse),
+    "Tuition plan": many(b.tuition, TUITION),
+    "Signed by": line(b.signedBy),
+  };
+
+  const missing = ["Child legal name", "Birthday", "Location", "Preferred start date", "Days needed",
+    "Guardian 1 name", "Guardian 1 relationship", "Home address", "Signed by"].filter((k) => !f[k]);
+  if (!phoneOk(f["Guardian 1 phone"])) missing.push("Guardian 1 phone");
+  if (!emailOk(f["Guardian 1 email"])) missing.push("Guardian 1 email");
+  if (f["Guardian 2 phone"] && !phoneOk(f["Guardian 2 phone"])) missing.push("Guardian 2 phone");
+  if (f["Guardian 2 email"] && !emailOk(f["Guardian 2 email"])) missing.push("Guardian 2 email");
+  if (!f["Tuition plan"].length) missing.push("Tuition plan");
+  if (b.accurate !== true || b.understands !== true) missing.push("Acknowledgment");
+  if (missing.length) return json({ ok: false, error: "invalid", missing }, 400, cors);
+
+  // Signature time comes from our server, not the family's device.
+  const now = new Date();
+  const signedAt = now.toLocaleString("en-US", { timeZone: "America/New_York", dateStyle: "long", timeStyle: "long" });
+  const has = (v) => (Array.isArray(v) ? v.length : v);
+  const summary = Object.entries(f).filter(([, v]) => has(v))
+    .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+    .concat(`Signed and submitted: ${signedAt}`).join("\n");
+  const fields = Object.fromEntries(Object.entries(f).filter(([, v]) => has(v)));
+  await at(env, "POST", T.applications, {
+    records: [{ fields: { ...fields, "Status": "New", "Submitted": now.toISOString(), "Email summary": summary } }],
+  });
   return json({ ok: true }, 200, cors);
 }
 
